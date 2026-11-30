@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # ==============================================================================
-# NIBB ゲノムインフォマティクス・トレーニングコース (GITC 2027 春)
+# NIBB ゲノムインフォマティクス・トレーニングコース (GITC インフォマティクス入門)
 # Windows 11 (WSL2 / Ubuntu 24.04 LTS) 用 解析環境自動セットアップスクリプト
 #
 # 動作対象環境:
@@ -9,14 +9,16 @@
 #   - CPU: x86_64 (Intel / AMD) または aarch64 (ARM64)
 #
 # 設計方針:
+#   - 新規参加者と他コース（RNA-seq入門等）受講者の双方に対応する冪等設計。
 #   - 不足しているソフトウェアのみを補完し、既存の解析環境（apt / Conda /
 #     手動配置ツール・Python 環境・シェル設定）の優先順位や設定は極力変更しない。
 #   - PEP 668 に準拠し、システム Python への --break-system-packages による
 #     直接インストールは行わず、Ubuntu 24.04 公式パッケージのみを導入する。
 #
 # 使い方:
-#   curl -O https://raw.githubusercontent.com/nibb-unix/gitc202702-unix/main/scripts/setup_win.sh
-#   bash setup_win.sh
+#   cd
+#   curl -O https://raw.githubusercontent.com/nibb-unix/gitc202702-unix/main/scripts/setup_unix_win.sh
+#   bash setup_unix_win.sh
 # ==============================================================================
 
 # 対話的な設定画面（tzdata やサービス再起動確認など）が出ないようにする
@@ -42,7 +44,8 @@ FAILED_PACKAGES=()
 
 echo ""
 echo "============================================================"
-echo " NIBB GITC 解析環境セットアップ (Windows 11 / Ubuntu 24.04)"
+echo " NIBB GITC「インフォマティクス入門」解析環境セットアップ"
+echo " (Windows 11 / WSL2 / Ubuntu 24.04 LTS)"
 echo "============================================================"
 echo ""
 
@@ -52,7 +55,7 @@ echo ""
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" != "Linux" ]; then
     echo -e "${RED}[エラー] このスクリプトは Windows 11 (Ubuntu 24.04 / Linux) 専用です。${NC}"
-    echo "macOS をお使いの場合は、setup_mac.sh を使用してください。"
+    echo "macOS をお使いの場合は、setup_unix_mac.sh を使用してください。"
     exit 1
 fi
 
@@ -118,6 +121,7 @@ APT_PACKAGES=(
     "curl"
     "wget"
     "unzip"
+    "vim"
     "bowtie2"
     "samtools"
     "cutadapt"
@@ -156,8 +160,7 @@ mkdir -p "$HOME/bin"
 
 # 2-1. SRA Toolkit の導入
 if command -v fasterq-dump >/dev/null 2>&1; then
-    echo ">>> sratoolkit (fasterq-dump) は既に利用可能です（スキップ）。"
-    echo "    使用する実行ファイル: $(command -v fasterq-dump)"
+    echo ">>> sratoolkit (fasterq-dump) は既に利用可能です（スキップ: $(command -v fasterq-dump)）。"
 elif [ -x "$HOME/bin/sratoolkit/bin/fasterq-dump" ]; then
     echo ">>> sratoolkit は既に $HOME/bin/sratoolkit に配置済みです（スキップ）。"
 else
@@ -201,8 +204,7 @@ fi
 # 2-2. seqkit の導入（既存コマンドを優先し、未導入の場合のみ公式バイナリを取得）
 SEQKIT_VER="v2.14.0"
 if command -v seqkit >/dev/null 2>&1; then
-    echo ">>> seqkit は既に利用可能です（スキップ）。"
-    echo "    使用する実行ファイル: $(command -v seqkit)"
+    echo ">>> seqkit は既に利用可能です（スキップ: $(command -v seqkit)）。"
 elif [ -x "$HOME/bin/seqkit" ]; then
     echo ">>> seqkit は既に $HOME/bin/seqkit に配置済みです（スキップ）。"
 else
@@ -216,8 +218,7 @@ else
     if curl -fsSL -o "$TMP_WORK/seqkit.tar.gz" "$SEQKIT_URL"; then
         tar -zxf "$TMP_WORK/seqkit.tar.gz" -C "$TMP_WORK"
         if [ -f "$TMP_WORK/seqkit" ]; then
-            mv "$TMP_WORK/seqkit" "$HOME/bin/seqkit"
-            chmod +x "$HOME/bin/seqkit"
+            install -m 0755 "$TMP_WORK/seqkit" "$HOME/bin/seqkit"
             echo ">>> seqkit ($SEQKIT_VER) の配置が完了しました。"
         else
             echo -e "${YELLOW}[警告] seqkit の実行ファイルが見つかりませんでした。${NC}"
@@ -240,7 +241,7 @@ echo "------------------------------------------------------------"
 RC_FILE="$HOME/.bashrc"
 touch "$RC_FILE"
 
-# (1) ~/bin および ~/bin/sratoolkit/bin の PATH 設定（重複登録を防止して末尾に追加）
+# (1) ~/bin および ~/bin/sratoolkit/bin の PATH 設定（他コースと共通目印で重複防止）
 if grep -Fq "# Added by NIBB GITC setup script (User bin PATH)" "$RC_FILE" || \
    grep -Fq 'export PATH="$PATH:$HOME/bin:$HOME/bin/sratoolkit/bin"' "$RC_FILE"; then
     echo ">>> $RC_FILE には既に GITC の PATH 設定が存在します（スキップ）。"
@@ -303,6 +304,7 @@ check_tool() {
     local label="$1"
     local cmd="$2"
     local ver_cmd="$3"
+    local allow_pattern="${4:-}"
 
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo -e "  ${RED}[NG]${NC} $label （コマンドが見つかりません）"
@@ -310,9 +312,18 @@ check_tool() {
         return
     fi
 
-    local ver_out
-    if ver_out="$(eval "$ver_cmd" 2>&1 | awk 'NF {print; exit}')"; then
-        echo -e "  ${GREEN}[OK]${NC} $label  -->  ${ver_out}"
+    local raw_out rc ver_line
+    raw_out="$(eval "$ver_cmd" 2>&1)"
+    rc=$?
+    ver_line="$(printf '%s\n' "$raw_out" | awk 'NF {print; exit}')"
+
+    local is_err=false
+    if printf '%s\n' "$raw_out" | grep -Eiq "Can't locate|Compilation failed|symbol lookup error|error while loading shared libraries|Traceback|SyntaxError|Segmentation fault"; then
+        is_err=true
+    fi
+
+    if [ "$is_err" = false ] && [ -n "$ver_line" ] && { [ $rc -eq 0 ] || { [ -n "$allow_pattern" ] && printf '%s\n' "$raw_out" | grep -Eiq "$allow_pattern"; }; }; then
+        echo -e "  ${GREEN}[OK]${NC} $label  -->  ${ver_line}"
     else
         echo -e "  ${RED}[NG]${NC} $label （実行ファイルの動作エラー）"
         ALL_OK=false
@@ -322,6 +333,7 @@ check_tool() {
 check_tool "curl" "curl" "curl --version"
 check_tool "wget" "wget" "wget --version"
 check_tool "unzip" "unzip" "unzip -v"
+check_tool "vim" "vim" "vim --version"
 check_tool "bowtie2" "bowtie2" "bowtie2 --version"
 check_tool "samtools" "samtools" "samtools --version"
 check_tool "cutadapt" "cutadapt" "cutadapt --version"
@@ -351,7 +363,7 @@ if [ "$ALL_OK" = true ]; then
     echo " 設定を確実に反映するため、一度ターミナルを閉じて開き直してください。"
 else
     echo -e " ${RED}一部のソフトウェアのインストールまたは動作確認が完了しませんでした。${NC}"
-    echo " 1. 一度ターミナルを閉じて開き直し、再度 bash setup_win.sh を実行してください。"
+    echo " 1. 一度ターミナルを閉じて開き直し、再度 bash setup_unix_win.sh を実行してください。"
     echo " 2. それでも [NG] が残る場合は、Wiki の「Windows 11 手動インストール手順」をお試しください。"
 fi
 echo "============================================================"

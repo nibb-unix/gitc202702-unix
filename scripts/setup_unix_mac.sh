@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # ==============================================================================
-# NIBB ゲノムインフォマティクス・トレーニングコース (GITC 2027 春)
+# NIBB ゲノムインフォマティクス・トレーニングコース (GITC インフォマティクス入門)
 # macOS (Apple Silicon / macOS Sequoia 15 以降) 用 解析環境自動セットアップスクリプト
 #
 # 動作対象環境:
@@ -9,14 +9,16 @@
 #   - OS : macOS Sequoia (15) 以降
 #
 # 設計方針:
+#   - 新規参加者と他コース（RNA-seq入門等）受講者の双方に対応する冪等設計。
 #   - 不足しているソフトウェアのみを補完し、既存の解析環境（Homebrew / Conda /
 #     手動配置ツール・Python 環境・シェル設定）の優先順位や設定は極力変更しない。
 #   - PEP 668 に準拠し、Homebrew 管理下の Python 環境へ --break-system-packages で
 #     直接インストールすることは避け、専用仮想環境（~/.gitc_venv）を利用する。
 #
 # 使い方:
-#   curl -O https://raw.githubusercontent.com/nibb-unix/gitc202702-unix/main/scripts/setup_mac.sh
-#   bash setup_mac.sh
+#   cd
+#   curl -O https://raw.githubusercontent.com/nibb-unix/gitc202702-unix/main/scripts/setup_unix_mac.sh
+#   bash setup_unix_mac.sh
 # ==============================================================================
 
 # 表示用のカラーコード定義
@@ -30,7 +32,8 @@ FAILED_PACKAGES=()
 
 echo ""
 echo "============================================================"
-echo " NIBB GITC 解析環境セットアップ (macOS / Apple Silicon)"
+echo " NIBB GITC「インフォマティクス入門」解析環境セットアップ"
+echo " (macOS / Apple Silicon)"
 echo "============================================================"
 echo ""
 
@@ -40,7 +43,7 @@ echo ""
 OS_NAME="$(uname -s)"
 if [ "$OS_NAME" != "Darwin" ]; then
     echo -e "${RED}[エラー] このスクリプトは macOS 専用です。${NC}"
-    echo "Windows 11 (Ubuntu / WSL2) をお使いの場合は、setup_win.sh を使用してください。"
+    echo "Windows 11 (Ubuntu / WSL2) をお使いの場合は、setup_unix_win.sh を使用してください。"
     exit 1
 fi
 
@@ -111,6 +114,9 @@ if ! brew update; then
     echo -e "${RED}[エラー] brew update に失敗しました。ネットワーク接続を確認してください。${NC}"
     exit 1
 fi
+
+# Step 1 で更新済みのため、以降のループ内での重複自動アップデートを抑止
+export HOMEBREW_NO_AUTO_UPDATE=1
 
 # ------------------------------------------------------------------------------
 # 2. 解析ソフトウェアの一括インストール（brew install）
@@ -186,7 +192,7 @@ elif [ -x "$VENV_DIR/bin/python3" ] && "$VENV_DIR/bin/python3" -c "import numpy,
 else
     echo ">>> Homebrew Python 管理領域を保護するため、専用仮想環境 ($VENV_DIR) に導入します..."
     if [ -x "$BREW_PYTHON" ]; then
-        if "$BREW_PYTHON" -m venv "$VENV_DIR" && \
+        if { [ -x "$VENV_DIR/bin/pip" ] || "$BREW_PYTHON" -m venv "$VENV_DIR"; } && \
            "$VENV_DIR/bin/pip" install --quiet --upgrade pip && \
            "$VENV_DIR/bin/pip" install --quiet numpy HTSeq; then
             echo ">>> numpy と HTSeq のインストールが完了しました。"
@@ -229,7 +235,7 @@ fi
 
 # (2) ~/bin ディレクトリの作成と PATH 設定（講義演習および htseq-count 用）
 mkdir -p "$HOME/bin"
-if [ -x "$VENV_DIR/bin/htseq-count" ]; then
+if [ -x "$VENV_DIR/bin/htseq-count" ] && { [ ! -e "$HOME/bin/htseq-count" ] || [ -L "$HOME/bin/htseq-count" ]; }; then
     ln -sfn "$VENV_DIR/bin/htseq-count" "$HOME/bin/htseq-count"
 fi
 
@@ -280,6 +286,7 @@ check_tool() {
     local label="$1"
     local cmd="$2"
     local ver_cmd="$3"
+    local allow_pattern="${4:-}"
 
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo -e "  ${RED}[NG]${NC} $label （コマンドが見つかりません）"
@@ -287,16 +294,28 @@ check_tool() {
         return
     fi
 
-    local ver_out
-    if ver_out="$(eval "$ver_cmd" 2>&1 | awk 'NF {print; exit}')"; then
-        echo -e "  ${GREEN}[OK]${NC} $label  -->  ${ver_out}"
+    local raw_out rc ver_line
+    raw_out="$(eval "$ver_cmd" 2>&1)"
+    rc=$?
+    ver_line="$(printf '%s\n' "$raw_out" | awk 'NF {print; exit}')"
+
+    local is_err=false
+    if printf '%s\n' "$raw_out" | grep -Eiq "Can't locate|Compilation failed|dyld|Symbol not found|Abort trap|bad interpreter|Traceback|SyntaxError|Segmentation fault"; then
+        is_err=true
+    fi
+
+    if [ "$is_err" = false ] && [ -n "$ver_line" ] && { [ $rc -eq 0 ] || { [ -n "$allow_pattern" ] && printf '%s\n' "$raw_out" | grep -Eiq "$allow_pattern"; }; }; then
+        echo -e "  ${GREEN}[OK]${NC} $label  -->  ${ver_line}"
     else
         echo -e "  ${RED}[NG]${NC} $label （実行ファイルの動作エラー）"
         ALL_OK=false
     fi
 }
 
+check_tool "curl" "curl" "curl --version"
 check_tool "wget" "wget" "wget --version"
+check_tool "unzip" "unzip" "unzip -v"
+check_tool "vim" "vim" "vim --version"
 check_tool "bowtie2" "bowtie2" "bowtie2 --version"
 check_tool "samtools" "samtools" "samtools --version"
 check_tool "cutadapt" "cutadapt" "cutadapt --version"
@@ -306,13 +325,11 @@ check_tool "fasterq-dump (sratoolkit)" "fasterq-dump" "fasterq-dump --version"
 check_tool "seqkit" "seqkit" "seqkit version"
 check_tool "python3" "python3" "python3 --version"
 
-# Python ライブラリ（既存環境 または 専用仮想環境 ~/.gitc_venv）の読み込み確認
-PY_CHECK_BIN="python3"
-if [ -x "$VENV_DIR/bin/python3" ]; then
-    PY_CHECK_BIN="$VENV_DIR/bin/python3"
-fi
-
-if PY_LIB_VER="$("$PY_CHECK_BIN" -c 'import numpy, HTSeq; print(f"numpy {numpy.__version__}, HTSeq {HTSeq.__version__}")' 2>/dev/null)"; then
+# Python ライブラリ（専用仮想環境 ~/.gitc_venv または既存環境）の読み込み確認
+PY_LIB_VER=""
+if [ -x "$VENV_DIR/bin/python3" ] && PY_LIB_VER="$("$VENV_DIR/bin/python3" -c 'import numpy, HTSeq; print(f"numpy {numpy.__version__}, HTSeq {HTSeq.__version__}")' 2>/dev/null)"; then
+    echo -e "  ${GREEN}[OK]${NC} Pythonライブラリ  -->  ${PY_LIB_VER}"
+elif PY_LIB_VER="$(python3 -c 'import numpy, HTSeq; print(f"numpy {numpy.__version__}, HTSeq {HTSeq.__version__}")' 2>/dev/null)"; then
     echo -e "  ${GREEN}[OK]${NC} Pythonライブラリ  -->  ${PY_LIB_VER}"
 else
     echo -e "  ${RED}[NG]${NC} Pythonライブラリ (numpy, HTSeq)"
@@ -331,7 +348,7 @@ if [ "$ALL_OK" = true ]; then
     echo " 設定を確実に反映するため、一度ターミナルを完全に終了（Command + Q）して開き直してください。"
 else
     echo -e " ${RED}一部のソフトウェアのインストールまたは動作確認が完了しませんでした。${NC}"
-    echo " 1. 一度ターミナルを閉じて開き直し、再度 bash setup_mac.sh を実行してください。"
+    echo " 1. 一度ターミナルを閉じて開き直し、再度 bash setup_unix_mac.sh を実行してください。"
     echo " 2. それでも [NG] が残る場合は、Wiki の「macOS 手動インストール手順」をお試しください。"
 fi
 echo "============================================================"
