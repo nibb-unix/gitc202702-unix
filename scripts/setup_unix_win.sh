@@ -24,6 +24,9 @@
 # 対話的な設定画面（tzdata やサービス再起動確認など）が出ないようにする
 export DEBIAN_FRONTEND=noninteractive
 
+# Ubuntu 初回起動直後のバックグラウンド自動更新による dpkg ロックを最大120秒待機する
+APT_COMMON_OPTS=(-o DPkg::Lock::Timeout=120)
+
 # 表示用のカラーコード定義
 GREEN='\033[0;32m'
 RED='\033[0;31m'
@@ -41,6 +44,21 @@ trap cleanup EXIT
 
 # インストールに失敗した項目を記録する配列
 FAILED_PACKAGES=()
+
+# 既存コマンドが共有ライブラリ切れやインタープリタ不良なく動作するか検証する関数
+is_cmd_working() {
+    local cmd="$1"
+    local ver_cmd="$2"
+    command -v "$cmd" >/dev/null 2>&1 || return 1
+    local out rc
+    out="$(eval "$ver_cmd" 2>&1)"
+    rc=$?
+    [ $rc -eq 0 ] || return 1
+    if printf '%s\n' "$out" | grep -Eiq "Can't locate|Compilation failed|symbol lookup error|error while loading shared libraries|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Segmentation fault"; then
+        return 1
+    fi
+    return 0
+}
 
 echo ""
 echo "============================================================"
@@ -103,8 +121,9 @@ fi
 # ------------------------------------------------------------------------------
 echo "------------------------------------------------------------"
 echo " [Step 1/4] Ubuntu パッケージリストを更新しています..."
+echo " （※初回起動直後はバックグラウンド更新の完了を最大2分待機する場合があります）"
 echo "------------------------------------------------------------"
-if ! sudo apt-get update; then
+if ! sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_COMMON_OPTS[@]}" update; then
     echo -e "${RED}[エラー] apt パッケージリストの更新に失敗しました。ネットワーク接続を確認してください。${NC}"
     exit 1
 fi
@@ -132,21 +151,39 @@ APT_PACKAGES=(
     "python3-htseq"
 )
 
+MISSING_APT_PACKAGES=()
 for pkg in "${APT_PACKAGES[@]}"; do
     if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx "install ok installed"; then
         echo ">>> $pkg は既に apt で導入済みです（スキップ）。"
-        continue
-    fi
-
-    echo ">>> インストール中: $pkg"
-    if ! sudo apt-get install -y \
-        -o Dpkg::Options::="--force-confdef" \
-        -o Dpkg::Options::="--force-confold" \
-        "$pkg"; then
-        echo -e "${YELLOW}[警告] $pkg のインストールに失敗しました。後続の処理を続行します。${NC}"
-        FAILED_PACKAGES+=("$pkg")
+    else
+        MISSING_APT_PACKAGES+=("$pkg")
     fi
 done
+
+if [ ${#MISSING_APT_PACKAGES[@]} -gt 0 ]; then
+    echo ">>> 未導入のパッケージを一括インストール中: ${MISSING_APT_PACKAGES[*]}"
+    if ! sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_COMMON_OPTS[@]}" install -y \
+        -o Dpkg::Options::="--force-confdef" \
+        -o Dpkg::Options::="--force-confold" \
+        "${MISSING_APT_PACKAGES[@]}"; then
+        echo -e "${YELLOW}[警告] 一括インストールでエラーが発生したため、パッケージごとに再試行します...${NC}"
+        sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_COMMON_OPTS[@]}" install -f -y >/dev/null 2>&1 || true
+
+        for pkg in "${MISSING_APT_PACKAGES[@]}"; do
+            if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -qx "install ok installed"; then
+                continue
+            fi
+            echo ">>> 個別インストール中: $pkg"
+            if ! sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_COMMON_OPTS[@]}" install -y \
+                -o Dpkg::Options::="--force-confdef" \
+                -o Dpkg::Options::="--force-confold" \
+                "$pkg"; then
+                echo -e "${YELLOW}[警告] $pkg のインストールに失敗しました。後続の処理を続行します。${NC}"
+                FAILED_PACKAGES+=("$pkg")
+            fi
+        done
+    fi
+fi
 
 # ------------------------------------------------------------------------------
 # 2. sratoolkit と seqkit の導入（既存環境がある場合は優先してスキップ）
@@ -159,15 +196,18 @@ echo "------------------------------------------------------------"
 mkdir -p "$HOME/bin"
 
 # 2-1. SRA Toolkit の導入
-if command -v fasterq-dump >/dev/null 2>&1; then
+if is_cmd_working "fasterq-dump" "fasterq-dump --version"; then
     echo ">>> sratoolkit (fasterq-dump) は既に利用可能です（スキップ: $(command -v fasterq-dump)）。"
-elif [ -x "$HOME/bin/sratoolkit/bin/fasterq-dump" ]; then
+elif [ -x "$HOME/bin/sratoolkit/bin/fasterq-dump" ] && "$HOME/bin/sratoolkit/bin/fasterq-dump" --version >/dev/null 2>&1; then
     echo ">>> sratoolkit は既に $HOME/bin/sratoolkit に配置済みです（スキップ）。"
 else
     if [ "$ARCH_NAME" = "aarch64" ]; then
         # ARM64 (Snapdragon 等) は Ubuntu 24.04 公式パッケージを導入
         echo ">>> ARM64 環境のため apt 経由で sra-toolkit を導入しています..."
-        if ! sudo apt-get install -y sra-toolkit; then
+        if ! sudo DEBIAN_FRONTEND=noninteractive apt-get "${APT_COMMON_OPTS[@]}" install -y \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
+            sra-toolkit; then
             echo -e "${YELLOW}[警告] sra-toolkit のインストールに失敗しました。${NC}"
             FAILED_PACKAGES+=("sra-toolkit")
         fi
@@ -175,15 +215,19 @@ else
         # x86_64 (一般的な Intel / AMD Windows PC) は NCBI 公式バイナリを取得
         echo ">>> sratoolkit (NCBI 公式 Ubuntu バイナリ) をダウンロード・展開しています..."
         SRA_URL="https://ftp-trace.ncbi.nlm.nih.gov/sra/sdk/current/sratoolkit.current-ubuntu64.tar.gz"
-        if curl -fsSL -o "$TMP_WORK/sratoolkit.tar.gz" "$SRA_URL"; then
-            tar -zxf "$TMP_WORK/sratoolkit.tar.gz" -C "$TMP_WORK"
-            SRA_EXTRACTED_DIR="$(find "$TMP_WORK" -maxdepth 1 -type d -name "sratoolkit.*-ubuntu64" | head -n 1)"
-            if [ -n "$SRA_EXTRACTED_DIR" ]; then
-                rm -rf "$HOME/bin/sratoolkit"
-                mv "$SRA_EXTRACTED_DIR" "$HOME/bin/sratoolkit"
-                echo ">>> sratoolkit の配置が完了しました。"
+        if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 30 -o "$TMP_WORK/sratoolkit.tar.gz" "$SRA_URL"; then
+            if tar -zxf "$TMP_WORK/sratoolkit.tar.gz" -C "$TMP_WORK"; then
+                SRA_EXTRACTED_DIR="$(find "$TMP_WORK" -maxdepth 1 -type d -name "sratoolkit.*-ubuntu64" | head -n 1)"
+                if [ -n "$SRA_EXTRACTED_DIR" ]; then
+                    rm -rf "$HOME/bin/sratoolkit"
+                    mv "$SRA_EXTRACTED_DIR" "$HOME/bin/sratoolkit"
+                    echo ">>> sratoolkit の配置が完了しました。"
+                else
+                    echo -e "${YELLOW}[警告] sratoolkit の展開ディレクトリが見つかりませんでした。${NC}"
+                    FAILED_PACKAGES+=("sratoolkit")
+                fi
             else
-                echo -e "${YELLOW}[警告] sratoolkit の展開ディレクトリが見つかりませんでした。${NC}"
+                echo -e "${YELLOW}[警告] sratoolkit アーカイブの展開に失敗しました。${NC}"
                 FAILED_PACKAGES+=("sratoolkit")
             fi
         else
@@ -201,11 +245,11 @@ if [ ! -f "$HOME/.ncbi/user-settings.mkfg" ]; then
     fi
 fi
 
-# 2-2. seqkit の導入（既存コマンドを優先し、未導入の場合のみ公式バイナリを取得）
+# 2-2. seqkit の導入（既存コマンドを優先し、未導入・破損時のみ公式バイナリを取得）
 SEQKIT_VER="v2.14.0"
-if command -v seqkit >/dev/null 2>&1; then
+if is_cmd_working "seqkit" "seqkit version"; then
     echo ">>> seqkit は既に利用可能です（スキップ: $(command -v seqkit)）。"
-elif [ -x "$HOME/bin/seqkit" ]; then
+elif [ -x "$HOME/bin/seqkit" ] && "$HOME/bin/seqkit" version >/dev/null 2>&1; then
     echo ">>> seqkit は既に $HOME/bin/seqkit に配置済みです（スキップ）。"
 else
     echo ">>> seqkit ($SEQKIT_VER) をダウンロード・展開しています..."
@@ -215,13 +259,12 @@ else
         SEQKIT_URL="https://github.com/shenwei356/seqkit/releases/download/${SEQKIT_VER}/seqkit_linux_amd64.tar.gz"
     fi
 
-    if curl -fsSL -o "$TMP_WORK/seqkit.tar.gz" "$SEQKIT_URL"; then
-        tar -zxf "$TMP_WORK/seqkit.tar.gz" -C "$TMP_WORK"
-        if [ -f "$TMP_WORK/seqkit" ]; then
+    if curl -fSL --retry 3 --retry-delay 2 --connect-timeout 30 -o "$TMP_WORK/seqkit.tar.gz" "$SEQKIT_URL"; then
+        if tar -zxf "$TMP_WORK/seqkit.tar.gz" -C "$TMP_WORK" && [ -f "$TMP_WORK/seqkit" ]; then
             install -m 0755 "$TMP_WORK/seqkit" "$HOME/bin/seqkit"
             echo ">>> seqkit ($SEQKIT_VER) の配置が完了しました。"
         else
-            echo -e "${YELLOW}[警告] seqkit の実行ファイルが見つかりませんでした。${NC}"
+            echo -e "${YELLOW}[警告] seqkit の展開または実行ファイルの検出に失敗しました。${NC}"
             FAILED_PACKAGES+=("seqkit")
         fi
     else
@@ -318,7 +361,7 @@ check_tool() {
     ver_line="$(printf '%s\n' "$raw_out" | awk 'NF {print; exit}')"
 
     local is_err=false
-    if printf '%s\n' "$raw_out" | grep -Eiq "Can't locate|Compilation failed|symbol lookup error|error while loading shared libraries|Traceback|SyntaxError|Segmentation fault"; then
+    if printf '%s\n' "$raw_out" | grep -Eiq "Can't locate|Compilation failed|symbol lookup error|error while loading shared libraries|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Permission denied|Killed|Segmentation fault"; then
         is_err=true
     fi
 
@@ -341,6 +384,7 @@ check_tool "fastqc" "fastqc" "fastqc --version"
 check_tool "blastn (ncbi-blast+)" "blastn" "blastn -version"
 check_tool "fasterq-dump (sratoolkit)" "fasterq-dump" "fasterq-dump --version"
 check_tool "seqkit" "seqkit" "seqkit version"
+check_tool "htseq-count (HTSeq)" "htseq-count" "htseq-count --version" "usage|htseq"
 check_tool "python3 (/usr/bin/python3)" "/usr/bin/python3" "/usr/bin/python3 --version"
 
 # apt で導入したシステム Python 上のライブラリ読み込み確認

@@ -30,6 +30,21 @@ NC='\033[0m' # No Color
 # インストールに失敗した項目を記録する配列
 FAILED_PACKAGES=()
 
+# 既存コマンドが動的リンク切れやインタープリタ不良なく動作するか検証する関数
+is_cmd_working() {
+    local cmd="$1"
+    local ver_cmd="$2"
+    command -v "$cmd" >/dev/null 2>&1 || return 1
+    local out rc
+    out="$(eval "$ver_cmd" 2>&1)"
+    rc=$?
+    [ $rc -eq 0 ] || return 1
+    if printf '%s\n' "$out" | grep -Eiq "Can't locate|Compilation failed|dyld|Symbol not found|Abort trap|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Segmentation fault"; then
+        return 1
+    fi
+    return 0
+}
+
 echo ""
 echo "============================================================"
 echo " NIBB GITC「インフォマティクス入門」解析環境セットアップ"
@@ -73,13 +88,29 @@ if ! [[ "$MACOS_MAJOR" =~ ^[0-9]+$ ]] || [ "$MACOS_MAJOR" -lt 15 ]; then
 fi
 
 echo "検出されたシステム: macOS ${MACOS_VER} (${ARCH_NAME} / Apple Silicon)"
+
+# ログインシェルの確認（古い Mac からの移行で bash 等になっている場合の注意喚起）
+USER_LOGIN_SHELL="${SHELL:-}"
+case "$USER_LOGIN_SHELL" in
+    */zsh) ;;
+    *)
+        echo ""
+        echo -e "${YELLOW}[注意] 現在のログインシェルが zsh ではありません（検出: ${USER_LOGIN_SHELL:-不明}）。${NC}"
+        echo "PATH 設定は zsh 用（~/.zprofile, ~/.zshrc）に書き込まれます。"
+        echo "完了後に以下のコマンドで macOS 標準の zsh へ切り替えることを推奨します:"
+        echo "  chsh -s /bin/zsh"
+        ;;
+esac
 echo ""
 
-# Xcode Command Line Tools の確認
-if ! xcode-select -p >/dev/null 2>&1; then
-    echo -e "${RED}[エラー] Xcode Command Line Tools がインストールされていません。${NC}"
+# Xcode Command Line Tools の確認（OS アップデート直後のリンク切れ・実体欠落も検証）
+CLT_DIR="$(xcode-select -p 2>/dev/null || true)"
+if [ -z "$CLT_DIR" ] || [ ! -x "$CLT_DIR/usr/bin/clang" ] || ! "$CLT_DIR/usr/bin/clang" --version >/dev/null 2>&1; then
+    echo -e "${RED}[エラー] Xcode Command Line Tools が未導入、または更新が必要です。${NC}"
     echo "先に PDF マニュアル（setup_mac.pdf）の手順に従い、以下を実行してください:"
     echo "  xcode-select --install"
+    echo "（※OS アップデート直後等で already installed と表示される場合は、"
+    echo "  「システム設定」＞「一般」＞「ソフトウェアアップデート」から更新をご確認ください）"
     exit 1
 fi
 
@@ -96,7 +127,7 @@ else
 fi
 
 # 現在のスクリプト実行環境で brew とその配下のコマンドを使えるようにする
-eval "$("$BREW_BIN" shellenv)"
+eval "$("$BREW_BIN" shellenv bash)"
 BREW_PREFIX="$("$BREW_BIN" --prefix)"
 echo "使用する Homebrew: ${BREW_BIN} (prefix: ${BREW_PREFIX})"
 echo ""
@@ -139,6 +170,8 @@ BREW_PACKAGES=(
     "python3"
 )
 
+MISSING_BREW_PACKAGES=()
+
 for pkg in "${BREW_PACKAGES[@]}"; do
     # 既に Homebrew で導入済みの場合は再インストール・不要なアップグレードをスキップ
     if brew list --formula "$pkg" >/dev/null 2>&1; then
@@ -146,23 +179,54 @@ for pkg in "${BREW_PACKAGES[@]}"; do
         continue
     fi
 
-    # python3 以外は、Conda 等で既にコマンドが存在する場合も既存環境を優先してスキップ
+    # python3 以外は、Conda 等で既に正常動作するコマンドが存在する場合も既存環境を優先してスキップ
     if [ "$pkg" != "python3" ]; then
-        check_target="$pkg"
-        [ "$pkg" = "blast" ] && check_target="blastn"
-        [ "$pkg" = "sratoolkit" ] && check_target="fasterq-dump"
-        if command -v "$check_target" >/dev/null 2>&1; then
+        case "$pkg" in
+            blast)
+                check_target="blastn"
+                check_ver_cmd="blastn -version"
+                ;;
+            sratoolkit)
+                check_target="fasterq-dump"
+                check_ver_cmd="fasterq-dump --version"
+                ;;
+            seqkit)
+                check_target="seqkit"
+                check_ver_cmd="seqkit version"
+                ;;
+            *)
+                check_target="$pkg"
+                check_ver_cmd="$pkg --version"
+                ;;
+        esac
+
+        if is_cmd_working "$check_target" "$check_ver_cmd"; then
             echo ">>> $pkg ($check_target) は既に利用可能です（スキップ: $(command -v "$check_target")）。"
             continue
+        elif command -v "$check_target" >/dev/null 2>&1; then
+            echo -e "${YELLOW}>>> 既存の $check_target に動作不良を検出したため、Homebrew から導入します...${NC}"
         fi
     fi
 
-    echo ">>> インストール中: $pkg"
-    if ! brew install "$pkg"; then
-        echo -e "${YELLOW}[警告] $pkg のインストールに失敗しました。後続の処理を続行します。${NC}"
-        FAILED_PACKAGES+=("$pkg")
-    fi
+    MISSING_BREW_PACKAGES+=("$pkg")
 done
+
+if [ ${#MISSING_BREW_PACKAGES[@]} -gt 0 ]; then
+    echo ">>> 未導入のソフトウェアを一括インストール中: ${MISSING_BREW_PACKAGES[*]}"
+    if ! brew install "${MISSING_BREW_PACKAGES[@]}"; then
+        echo -e "${YELLOW}[警告] 一括インストールが完了しなかったため、ソフトウェアごとに再試行します...${NC}"
+        for pkg in "${MISSING_BREW_PACKAGES[@]}"; do
+            if brew list --formula "$pkg" >/dev/null 2>&1; then
+                continue
+            fi
+            echo ">>> 個別インストール中: $pkg"
+            if ! brew install "$pkg"; then
+                echo -e "${YELLOW}[警告] $pkg のインストールに失敗しました。後続の処理を続行します。${NC}"
+                FAILED_PACKAGES+=("$pkg")
+            fi
+        done
+    fi
+fi
 
 # SRA Toolkit 未設定の新規環境のみ、公式の非対話コマンドでデフォルト設定を初期化
 if [ ! -f "$HOME/.ncbi/user-settings.mkfg" ]; then
@@ -181,24 +245,49 @@ echo " [Step 3/4] Python ライブラリ（numpy, HTSeq）を確認・導入し�
 echo "------------------------------------------------------------"
 
 VENV_DIR="$HOME/.gitc_venv"
-BREW_PYTHON="${BREW_PREFIX}/bin/python3"
-[ ! -x "$BREW_PYTHON" ] && BREW_PYTHON="$(command -v python3)"
+BREW_PY_PREFIX="$("$BREW_BIN" --prefix python3 2>/dev/null || echo "$BREW_PREFIX")"
+if [ -x "${BREW_PY_PREFIX}/bin/python3" ]; then
+    BREW_PYTHON="${BREW_PY_PREFIX}/bin/python3"
+elif [ -x "${BREW_PREFIX}/bin/python3" ]; then
+    BREW_PYTHON="${BREW_PREFIX}/bin/python3"
+else
+    BREW_PYTHON="$(command -v python3 || true)"
+fi
 
-# 既に現在の python3（または既存の仮想環境）で numpy と HTSeq が使える場合はスキップ
-if python3 -c "import numpy, HTSeq" >/dev/null 2>&1; then
-    echo ">>> Python ライブラリ (numpy, HTSeq) は既に利用可能です（スキップ）。"
-elif [ -x "$VENV_DIR/bin/python3" ] && "$VENV_DIR/bin/python3" -c "import numpy, HTSeq" >/dev/null 2>&1; then
+# 既存の仮想環境が破損している場合（Homebrew Python 更新後のリンク切れ等）は削除して再作成に備える
+if [ -d "$VENV_DIR" ]; then
+    if [ ! -x "$VENV_DIR/bin/python3" ] || ! "$VENV_DIR/bin/python3" -c "import sys" >/dev/null 2>&1; then
+        echo ">>> 既存の仮想環境 ($VENV_DIR) が無効になっているため再作成します..."
+        rm -rf "$VENV_DIR"
+    fi
+fi
+
+# 既に専用仮想環境または現在の python3（かつ htseq-count 動作可）で利用可能な場合はスキップ
+if [ -x "$VENV_DIR/bin/python3" ] && \
+   "$VENV_DIR/bin/python3" -c "import numpy, HTSeq" >/dev/null 2>&1 && \
+   [ -x "$VENV_DIR/bin/htseq-count" ]; then
     echo ">>> Python ライブラリ (numpy, HTSeq) は既に $VENV_DIR に導入済みです（スキップ）。"
+elif python3 -c "import numpy, HTSeq" >/dev/null 2>&1 && \
+     is_cmd_working "htseq-count" "htseq-count --version"; then
+    echo ">>> Python ライブラリ (numpy, HTSeq) および htseq-count は既に利用可能です（スキップ）。"
 else
     echo ">>> Homebrew Python 管理領域を保護するため、専用仮想環境 ($VENV_DIR) に導入します..."
-    if [ -x "$BREW_PYTHON" ]; then
+    if [ -n "$BREW_PYTHON" ] && [ -x "$BREW_PYTHON" ]; then
         if { [ -x "$VENV_DIR/bin/pip" ] || "$BREW_PYTHON" -m venv "$VENV_DIR"; } && \
            "$VENV_DIR/bin/pip" install --quiet --upgrade pip && \
            "$VENV_DIR/bin/pip" install --quiet numpy HTSeq; then
             echo ">>> numpy と HTSeq のインストールが完了しました。"
         else
-            echo -e "${YELLOW}[警告] Python ライブラリ (numpy, HTSeq) のインストールに失敗しました。${NC}"
-            FAILED_PACKAGES+=("Pythonライブラリ (numpy, HTSeq)")
+            echo ">>> 仮想環境をクリーンアップして再試行しています..."
+            rm -rf "$VENV_DIR"
+            if "$BREW_PYTHON" -m venv "$VENV_DIR" && \
+               "$VENV_DIR/bin/pip" install --quiet --upgrade pip && \
+               "$VENV_DIR/bin/pip" install --quiet numpy HTSeq; then
+                echo ">>> numpy と HTSeq のインストールが完了しました。"
+            else
+                echo -e "${YELLOW}[警告] Python ライブラリ (numpy, HTSeq) のインストールに失敗しました。${NC}"
+                FAILED_PACKAGES+=("Pythonライブラリ (numpy, HTSeq)")
+            fi
         fi
     else
         echo -e "${YELLOW}[警告] python3 が見つからないため Python ライブラリの導入をスキップしました。${NC}"
@@ -221,7 +310,7 @@ touch "$ZPROFILE" "$ZSHRC"
 # (1) Apple Silicon Mac (/opt/homebrew/bin/brew) の PATH 設定を未登録時のみ追記
 if [ "$BREW_BIN" = "/opt/homebrew/bin/brew" ]; then
     BREW_ENV_LINE='eval "$(/opt/homebrew/bin/brew shellenv)"'
-    if ! grep -Fqx "$BREW_ENV_LINE" "$ZPROFILE"; then
+    if ! grep -Eq '^[[:space:]]*eval[[:space:]]+"\$\(/opt/homebrew/bin/brew[[:space:]]+shellenv([[:space:]]+zsh)?\)"' "$ZPROFILE"; then
         {
             echo ""
             echo "# Added by NIBB GITC setup script (Homebrew PATH)"
@@ -239,7 +328,8 @@ if [ -x "$VENV_DIR/bin/htseq-count" ] && { [ ! -e "$HOME/bin/htseq-count" ] || [
     ln -sfn "$VENV_DIR/bin/htseq-count" "$HOME/bin/htseq-count"
 fi
 
-if grep -Eq '^[[:space:]]*[^#]*(\$HOME|~)/bin' "$ZPROFILE" "$ZSHRC" 2>/dev/null; then
+if grep -Fq "# Added by NIBB GITC setup script (User bin PATH)" "$ZPROFILE" "$ZSHRC" 2>/dev/null || \
+   grep -Eq '^[[:space:]]*(export[[:space:]]+)?(PATH=|path\+=)[^#]*(\$HOME|~)/bin([:"'\''/)[:space:]]|$)' "$ZPROFILE" "$ZSHRC" 2>/dev/null; then
     echo ">>> 既存の ~/bin PATH 設定を検出しました（スキップ）。"
 else
     cat << 'EOF' >> "$ZPROFILE"
@@ -300,7 +390,7 @@ check_tool() {
     ver_line="$(printf '%s\n' "$raw_out" | awk 'NF {print; exit}')"
 
     local is_err=false
-    if printf '%s\n' "$raw_out" | grep -Eiq "Can't locate|Compilation failed|dyld|Symbol not found|Abort trap|bad interpreter|Traceback|SyntaxError|Segmentation fault"; then
+    if printf '%s\n' "$raw_out" | grep -Eiq "Can't locate|Compilation failed|dyld|Symbol not found|Abort trap|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Permission denied|Killed|Segmentation fault"; then
         is_err=true
     fi
 
@@ -323,6 +413,7 @@ check_tool "fastqc" "fastqc" "fastqc --version"
 check_tool "blastn (blast)" "blastn" "blastn -version"
 check_tool "fasterq-dump (sratoolkit)" "fasterq-dump" "fasterq-dump --version"
 check_tool "seqkit" "seqkit" "seqkit version"
+check_tool "htseq-count (HTSeq)" "htseq-count" "htseq-count --version" "usage|htseq"
 check_tool "python3" "python3" "python3 --version"
 
 # Python ライブラリ（専用仮想環境 ~/.gitc_venv または既存環境）の読み込み確認
@@ -345,6 +436,12 @@ fi
 echo "============================================================"
 if [ "$ALL_OK" = true ]; then
     echo -e " ${GREEN}すべてのソフトウェアの準備が正常に完了しました！${NC}"
+    case "$USER_LOGIN_SHELL" in
+        */zsh) ;;
+        *)
+            echo -e " ${YELLOW}[重要] ログインシェルを zsh に切り替えるため、続けて chsh -s /bin/zsh を実行してください。${NC}"
+            ;;
+    esac
     echo " 設定を確実に反映するため、一度ターミナルを完全に終了（Command + Q）して開き直してください。"
 else
     echo -e " ${RED}一部のソフトウェアのインストールまたは動作確認が完了しませんでした。${NC}"
