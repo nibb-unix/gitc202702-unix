@@ -9,8 +9,8 @@
 #   - CPU: x86_64 (Intel / AMD) または aarch64 (ARM64)
 #
 # 設計方針:
-#   - 新規参加者と他コース（RNA-seq入門等）受講者の双方に対応する冪等設計。
-#   - 不足しているソフトウェアのみを補完し、既存の解析環境（apt / Conda /
+#   - 新規参加者と他コース（RNA-seq入門等）受講済みの連続参加者の双方に対応する冪等設計。
+#   - 不足・動作不良のソフトウェアのみを補完し、既存の解析環境（apt / Conda /
 #     手動配置ツール・Python 環境・シェル設定）の優先順位や設定は極力変更しない。
 #   - PEP 668 に準拠し、システム Python への --break-system-packages による
 #     直接インストールは行わず、Ubuntu 24.04 公式パッケージのみを導入する。
@@ -49,15 +49,18 @@ FAILED_PACKAGES=()
 is_cmd_working() {
     local cmd="$1"
     local ver_cmd="$2"
+    local allow_pattern="${3:-}"
     command -v "$cmd" >/dev/null 2>&1 || return 1
     local out rc
     out="$(eval "$ver_cmd" 2>&1)"
     rc=$?
-    [ $rc -eq 0 ] || return 1
-    if printf '%s\n' "$out" | grep -Eiq "Can't locate|Compilation failed|symbol lookup error|error while loading shared libraries|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Segmentation fault"; then
+    if printf '%s\n' "$out" | grep -Eiq "Can't locate|Compilation failed|symbol lookup error|error while loading shared libraries|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Permission denied|Killed|Segmentation fault"; then
         return 1
     fi
-    return 0
+    if [ $rc -eq 0 ] || { [ -n "$allow_pattern" ] && printf '%s\n' "$out" | grep -Eiq "$allow_pattern"; }; then
+        return 0
+    fi
+    return 1
 }
 
 echo ""

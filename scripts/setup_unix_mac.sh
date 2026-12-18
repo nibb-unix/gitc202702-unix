@@ -9,9 +9,9 @@
 #   - OS : macOS Sequoia (15) 以降
 #
 # 設計方針:
-#   - 新規参加者と他コース（RNA-seq入門等）受講者の双方に対応する冪等設計。
-#   - 不足しているソフトウェアのみを補完し、既存の解析環境（Homebrew / Conda /
-#     手動配置ツール・Python 環境・シェル設定）の優先順位や設定は極力変更しない。
+#   - 新規参加者と他コース（RNA-seq入門等）受講済みの連続参加者の双方に対応する冪等設計。
+#   - 不足・動作不良のソフトウェアのみを補完・修復し、既存の解析環境（Homebrew /
+#     Conda / 手動配置ツール・Python 環境・シェル設定）の優先順位や設定は保護する。
 #   - PEP 668 に準拠し、Homebrew 管理下の Python 環境へ --break-system-packages で
 #     直接インストールすることは避け、専用仮想環境（~/.gitc_venv）を利用する。
 #
@@ -34,15 +34,18 @@ FAILED_PACKAGES=()
 is_cmd_working() {
     local cmd="$1"
     local ver_cmd="$2"
+    local allow_pattern="${3:-}"
     command -v "$cmd" >/dev/null 2>&1 || return 1
     local out rc
     out="$(eval "$ver_cmd" 2>&1)"
     rc=$?
-    [ $rc -eq 0 ] || return 1
-    if printf '%s\n' "$out" | grep -Eiq "Can't locate|Compilation failed|dyld|Symbol not found|Abort trap|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Segmentation fault"; then
+    if printf '%s\n' "$out" | grep -Eiq "Can't locate|Compilation failed|dyld|Symbol not found|Abort trap|bad interpreter|Traceback|SyntaxError|ModuleNotFoundError|ImportError|No module named|Permission denied|Killed|Segmentation fault"; then
         return 1
     fi
-    return 0
+    if [ $rc -eq 0 ] || { [ -n "$allow_pattern" ] && printf '%s\n' "$out" | grep -Eiq "$allow_pattern"; }; then
+        return 0
+    fi
+    return 1
 }
 
 echo ""
@@ -126,7 +129,7 @@ else
     exit 1
 fi
 
-# 現在のスクリプト実行環境で brew とその配下のコマンドを使えるようにする
+# 現在のスクリプト実行環境 (bash) で brew とその配下のコマンドを使えるようにする
 eval "$("$BREW_BIN" shellenv bash)"
 BREW_PREFIX="$("$BREW_BIN" --prefix)"
 echo "使用する Homebrew: ${BREW_BIN} (prefix: ${BREW_PREFIX})"
@@ -146,7 +149,7 @@ if ! brew update; then
     exit 1
 fi
 
-# Step 1 で更新済みのため、以降のループ内での重複自動アップデートを抑止
+# Step 1 で更新済みのため、以降のコマンド実行ごとの重複自動アップデートを抑止
 export HOMEBREW_NO_AUTO_UPDATE=1
 
 # ------------------------------------------------------------------------------
@@ -155,6 +158,7 @@ export HOMEBREW_NO_AUTO_UPDATE=1
 echo ""
 echo "------------------------------------------------------------"
 echo " [Step 2/4] 解析ソフトウェアを一括インストールしています..."
+echo " （※途中で [y/n] と表示された場合は y を入力してください）"
 echo "------------------------------------------------------------"
 
 # すべて Homebrew 公式リポジトリ (homebrew/core) から導入可能
@@ -173,33 +177,47 @@ BREW_PACKAGES=(
 MISSING_BREW_PACKAGES=()
 
 for pkg in "${BREW_PACKAGES[@]}"; do
-    # 既に Homebrew で導入済みの場合は再インストール・不要なアップグレードをスキップ
+    case "$pkg" in
+        blast)
+            check_target="blastn"
+            check_ver_cmd="blastn -version"
+            ;;
+        sratoolkit)
+            check_target="fasterq-dump"
+            check_ver_cmd="fasterq-dump --version"
+            ;;
+        seqkit)
+            check_target="seqkit"
+            check_ver_cmd="seqkit version"
+            ;;
+        *)
+            check_target="$pkg"
+            check_ver_cmd="$pkg --version"
+            ;;
+    esac
+
+    # 既に Homebrew で導入済みの場合は実動作を確認し、正常ならスキップ・破損時のみ修復
     if brew list --formula "$pkg" >/dev/null 2>&1; then
-        echo ">>> $pkg は既に Homebrew で導入済みです（スキップ）。"
+        if [ "$pkg" = "python3" ]; then
+            BREW_PY_CHECK="$("$BREW_BIN" --prefix python3 2>/dev/null || echo "$BREW_PREFIX")/bin/python3"
+            if [ -x "$BREW_PY_CHECK" ] && "$BREW_PY_CHECK" --version >/dev/null 2>&1; then
+                echo ">>> $pkg は既に Homebrew で導入済みです（スキップ）。"
+                continue
+            fi
+        elif is_cmd_working "$check_target" "$check_ver_cmd"; then
+            echo ">>> $pkg は既に Homebrew で導入済みです（スキップ）。"
+            continue
+        fi
+        echo -e "${YELLOW}>>> Homebrew 導入済みの $pkg に動作不良を検出したため、再インストールします...${NC}"
+        if ! brew reinstall "$pkg"; then
+            echo -e "${YELLOW}[警告] $pkg の再インストールに失敗しました。後続の処理を続行します。${NC}"
+            FAILED_PACKAGES+=("$pkg")
+        fi
         continue
     fi
 
     # python3 以外は、Conda 等で既に正常動作するコマンドが存在する場合も既存環境を優先してスキップ
     if [ "$pkg" != "python3" ]; then
-        case "$pkg" in
-            blast)
-                check_target="blastn"
-                check_ver_cmd="blastn -version"
-                ;;
-            sratoolkit)
-                check_target="fasterq-dump"
-                check_ver_cmd="fasterq-dump --version"
-                ;;
-            seqkit)
-                check_target="seqkit"
-                check_ver_cmd="seqkit version"
-                ;;
-            *)
-                check_target="$pkg"
-                check_ver_cmd="$pkg --version"
-                ;;
-        esac
-
         if is_cmd_working "$check_target" "$check_ver_cmd"; then
             echo ">>> $pkg ($check_target) は既に利用可能です（スキップ: $(command -v "$check_target")）。"
             continue
@@ -237,7 +255,7 @@ if [ ! -f "$HOME/.ncbi/user-settings.mkfg" ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 3. Python ライブラリ（numpy, HTSeq）の導入（専用仮想環境 ~/.gitc_venv）
+# 3. Python ライブラリ（numpy, HTSeq）の導入（専用仮想環境 ~/.gitc_venv・他コース互換維持）
 # ------------------------------------------------------------------------------
 echo ""
 echo "------------------------------------------------------------"
@@ -263,12 +281,13 @@ if [ -d "$VENV_DIR" ]; then
 fi
 
 # 既に専用仮想環境または現在の python3（かつ htseq-count 動作可）で利用可能な場合はスキップ
+# （RNA-seq入門で numpy のみ導入済みの ~/.gitc_venv がある場合は、同じ仮想環境へ HTSeq を追記導入する）
 if [ -x "$VENV_DIR/bin/python3" ] && \
    "$VENV_DIR/bin/python3" -c "import numpy, HTSeq" >/dev/null 2>&1 && \
    [ -x "$VENV_DIR/bin/htseq-count" ]; then
     echo ">>> Python ライブラリ (numpy, HTSeq) は既に $VENV_DIR に導入済みです（スキップ）。"
 elif python3 -c "import numpy, HTSeq" >/dev/null 2>&1 && \
-     is_cmd_working "htseq-count" "htseq-count --version"; then
+     PATH="$PATH:$HOME/bin" is_cmd_working "htseq-count" "htseq-count --version" "usage|htseq"; then
     echo ">>> Python ライブラリ (numpy, HTSeq) および htseq-count は既に利用可能です（スキップ）。"
 else
     echo ">>> Homebrew Python 管理領域を保護するため、専用仮想環境 ($VENV_DIR) に導入します..."
@@ -322,10 +341,15 @@ if [ "$BREW_BIN" = "/opt/homebrew/bin/brew" ]; then
     fi
 fi
 
-# (2) ~/bin ディレクトリの作成と PATH 設定（講義演習および htseq-count 用）
+# (2) ~/bin ディレクトリの作成とリンク整合・PATH 設定（講義演習および htseq-count / 他コース互換用）
 mkdir -p "$HOME/bin"
 if [ -x "$VENV_DIR/bin/htseq-count" ] && { [ ! -e "$HOME/bin/htseq-count" ] || [ -L "$HOME/bin/htseq-count" ]; }; then
     ln -sfn "$VENV_DIR/bin/htseq-count" "$HOME/bin/htseq-count"
+fi
+
+# 他コース（RNA-seq入門）で作成された ~/bin/python シンボリックリンクが存在する場合、再作成された ~/.gitc_venv と整合させる
+if [ -L "$HOME/bin/python" ] && [ -x "$VENV_DIR/bin/python3" ]; then
+    ln -sfn "$VENV_DIR/bin/python3" "$HOME/bin/python"
 fi
 
 if grep -Fq "# Added by NIBB GITC setup script (User bin PATH)" "$ZPROFILE" "$ZSHRC" 2>/dev/null || \
